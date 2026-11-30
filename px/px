@@ -6,7 +6,9 @@
 import fcntl
 import functools
 import json
+import os
 import re
+import shutil
 import subprocess
 import sys
 from contextlib import contextmanager
@@ -16,7 +18,12 @@ from urllib.request import urlopen
 CONFIG = "/etc/px.conf"
 CADDY = "/etc/caddy/conf.d/pretalx.conf"
 SOCKET = "/run/gunicorn/pretalx_{}"
-PYTHON_VERSION = f"{sys.version_info.major}.{sys.version_info.minor}"
+CORE_REPOSITORY = "https://github.com/pretalx/pretalx.git"
+# Not in pretalx's uv.lock, so installed unpinned on top of the locked set.
+EXTRA_PACKAGES = ["gunicorn", "django_extensions", "ipython"]
+# Recipes that only run manage.py. Others (install, deps-upgrade, …) call
+# uv sync / uv pip explicitly and would rewrite the live venv.
+JUST_RECIPES = {"run", "shell", "python"}
 
 # pretalx.urls loads plugin URLs under suppress(ImportError): a plugin that does
 # not match the installed core silently loses its routes. Import them explicitly.
@@ -53,8 +60,9 @@ Usage:
   px stop        Stop the currently active pretalx
   px run         Run a command with the current pretalx, e.g. px run shell_scoped --override
   px celery      Run a celery command with the current pretalx, e.g. px celery events, or px celery inspect [active/scheduled]
+  px just        Run a pretalx justfile recipe (run, shell, python) against the current pretalx, e.g. px just python
   px update      Update to a given git ref, or main, if none was given.
-                 Builds the inactive venv and switches to it.
+                 Recreates the inactive venv from pretalx's uv.lock and switches to it.
        --no-plugins  Keeps the plugin versions the running venv has
        --skip-rebuild  Skips the rebuild step
   px init        Install all configured plugins
@@ -160,6 +168,26 @@ def celery_run(*, args, **kwargs):
     return _run_venv_command(args=["-m", "celery", *args], **kwargs)
 
 
+def just_run(*, args):
+    config = get_config()
+    if not args or args[0] not in JUST_RECIPES:
+        print(
+            f"px just runs only these recipes: {', '.join(sorted(JUST_RECIPES))}",
+            file=sys.stderr,
+        )
+        sys.exit(2)
+    worktree = core_worktree(config, config["current"])
+    if not Path(worktree).exists():
+        print(
+            f"No pretalx checkout at {worktree}. Run px update first.", file=sys.stderr
+        )
+        sys.exit(1)
+    # PYTHONSAFEPATH: manage.py runs from the worktree's src/, which would
+    # otherwise shadow the installed package (and its compiled translations).
+    env = {**uv_env(config, config["current"]), "PYTHONSAFEPATH": "1"}
+    subprocess_run(["just", *args], cwd=worktree, env=env, check=True)
+
+
 def sha_equal(a, b):
     return a[:7] == b[:7]
 
@@ -168,6 +196,9 @@ def get_current_commit(config=None):
     config = config or get_config()
     user = config["user"]
     current = config["current"]
+    if head := git_head(core_worktree(config, current)):
+        return head
+    # venvs from before the uv switch: pip recorded the commit at install.
     for path in Path(f"/var/lib/{user}/{current}/lib").glob(
         "python*/site-packages/pretalx-*.dist-info/direct_url.json"
     ):
@@ -211,13 +242,112 @@ def plugin_worktree(config, venv, plugin):
     return f"/var/lib/{config['user']}/{venv}/src/{plugin['name']}"
 
 
+# Core follows the same layout: core/ is only fetched, <venv>/src/pretalx is
+# the worktree whose uv.lock the venv is synced from.
+def core_checkout(config):
+    return f"/var/lib/{config['user']}/core"
+
+
+def core_worktree(config, venv):
+    return f"/var/lib/{config['user']}/{venv}/src/pretalx"
+
+
+def uv_env(config, venv):
+    # UV_NO_SYNC: without it, any `uv run` against the venv first rebuilds
+    # pretalx into it as an editable install.
+    # VIRTUAL_ENV is px's own `uv run --script` environment.
+    return {
+        **{key: value for key, value in os.environ.items() if key != "VIRTUAL_ENV"},
+        "UV_PROJECT_ENVIRONMENT": f"/var/lib/{config['user']}/{venv}",
+        "UV_NO_SYNC": "1",
+        "UV_FROZEN": "1",
+        "UV_PYTHON_DOWNLOADS": "never",
+    }
+
+
+def uv_pip_install(config, venv, args, cwd):
+    python = f"/var/lib/{config['user']}/{venv}/bin/python"
+    subprocess_run(
+        ["uv", "pip", "install", "--python", python, *args],
+        cwd=cwd,
+        env=uv_env(config, venv),
+        check=True,
+    )
+
+
+def build_venv(config, venv, version):
+    """Recreate venv from scratch with core at version, as locked in uv.lock.
+    Deletes the venv directory: never call this on the running venv."""
+    cwd = f"/var/lib/{config['user']}"
+    venv_dir = f"{cwd}/{venv}"
+    checkout = core_checkout(config)
+    if not Path(checkout).exists():
+        subprocess_run(
+            ["git", "clone", "--quiet", CORE_REPOSITORY, checkout], check=True, cwd=cwd
+        )
+    subprocess_run(
+        ["git", "fetch", "--quiet", "--tags", "--force", "origin"],
+        cwd=checkout,
+        check=True,
+    )
+    commit = None
+    for ref in (f"origin/{version}", version):
+        result = subprocess.run(
+            ["git", "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}"],
+            cwd=checkout,
+            capture_output=True,
+            text=True,
+        )
+        if result.returncode == 0:
+            commit = result.stdout.strip()
+            break
+    if not commit:
+        raise Exception(f"Unknown pretalx ref {version!r}.")
+
+    print(f"Recreating {venv} …")
+    shutil.rmtree(venv_dir, ignore_errors=True)
+    subprocess_run(["git", "worktree", "prune"], cwd=checkout, check=True)
+    env = uv_env(config, venv)
+    subprocess_run(
+        ["uv", "venv", "--python", "/usr/bin/python3", venv_dir],
+        cwd=cwd,
+        env=env,
+        check=True,
+    )
+    worktree = core_worktree(config, venv)
+    subprocess_run(
+        ["git", "worktree", "add", "--force", "--detach", worktree, commit],
+        cwd=checkout,
+        check=True,
+    )
+    print(f"Installing pretalx {commit} …")
+    subprocess_run(
+        [
+            "uv",
+            "sync",
+            "--frozen",
+            "--no-editable",
+            "--inexact",
+            "--no-dev",
+            "--extra",
+            "postgres",
+        ],
+        cwd=worktree,
+        env={key: value for key, value in env.items() if key != "UV_NO_SYNC"},
+        check=True,
+    )
+    uv_pip_install(config, venv, EXTRA_PACKAGES, cwd=cwd)
+
+
 def fetch_plugins(config):
     """Fetch every plugin and return {name: upstream commit}."""
     heads = {}
     for plugin in config.get("plugins", []):
         path = plugin_checkout(config, plugin)
         if not Path(path).exists():
-            print(f"WARNING: {plugin['name']} has no checkout at {path}, skipping. Run px init.")
+            print(
+                f"WARNING: {plugin['name']} has no checkout at {path}, skipping. Run px init."
+            )
             continue
         subprocess_run(["git", "fetch", "--quiet"], cwd=path, check=True)
         result = subprocess.run(
@@ -266,11 +396,7 @@ def install_plugins(config, venv, heads):
             )
         # Reinstall even if only the commit moved: an editable install records
         # dependencies at install time, so a pull alone never adds new ones.
-        subprocess_run(
-            [f"/var/lib/{config['user']}/{venv}/bin/pip", "install", "-e", worktree],
-            cwd=worktree,
-            check=True,
-        )
+        uv_pip_install(config, venv, ["-e", worktree], cwd=worktree)
 
 
 def verify_venv(config, venv):
@@ -442,48 +568,12 @@ def _update(config, *, version, plugins, skip_rebuild=False):
     current_venv = config["current"]
     next_venv = [venv for venv in config["venvs"] if venv != current_venv][0]
     cwd = f"/var/lib/{user}"
-    path = f"{cwd}/{next_venv}/bin/pip"
 
-    # Apparently, updates from git are currently not guaranteed? I'm not sure what broke, but this fixes it.
-    print("Uninstalling old version …")
-    subprocess_run(
-        [
-            path,
-            "uninstall",
-            "-y",
-            "pretalx",
-        ],
-        check=True,
-        cwd=cwd,
-    )
-
-    print("Installing new version …")
-    subprocess_run(
-        [
-            path,
-            "install",
-            "-U",
-            "--upgrade-strategy",
-            "eager",
-            f"git+https://github.com/pretalx/pretalx.git@{version}#egg=pretalx",
-            "gunicorn",
-            "wheel",
-            "django_extensions",
-            "ipython",
-            "psycopg2-binary",
-        ],
-        check=True,
-        cwd=cwd,
-    )
+    build_venv(config, next_venv, version)
     print("Installing plugins …")
     install_plugins(config, next_venv, plugins)
-    subprocess_run(
-        [
-            "cp",
-            f"{cwd}/override_settings.py",
-            f"{cwd}/{next_venv}/lib/python{PYTHON_VERSION}/site-packages/pretalx/",
-        ]
-    )
+    (package,) = Path(f"{cwd}/{next_venv}/lib").glob("python*/site-packages/pretalx")
+    subprocess_run(["cp", f"{cwd}/override_settings.py", f"{package}/"], check=True)
     print("Migrating …")
     pretalx_run(args=["migrate"], env=next_venv, config=config)
     if not skip_rebuild:
@@ -537,37 +627,9 @@ def init(*, args):
     cwd = f"/var/lib/{user}"
     if "--system" in args:
         for venv in config["venvs"]:
-            path = f"{cwd}/{venv}/bin/pip"
-            if not Path(path).exists():
-                subprocess_run(
-                    [
-                        "python3",
-                        "-m",
-                        "venv",
-                        venv,
-                    ],
-                    check=True,
-                    cwd=cwd,
-                )
-            version = "main"
-            # run install
-            subprocess_run(
-                [
-                    path,
-                    "install",
-                    "--upgrade-strategy",
-                    "eager",
-                    "-U",
-                    "gunicorn",
-                    "wheel",
-                    "psycopg2-binary",
-                    "django_extensions",
-                    "ipython",
-                    f"git+https://github.com/pretalx/pretalx.git@{version}#egg=pretalx",
-                ],
-                check=True,
-                cwd=cwd,
-            )
+            # build_venv wipes the directory, so only build missing venvs.
+            if not Path(f"{cwd}/{venv}/bin/python").exists():
+                build_venv(config, venv, "main")
     for plugin in config.get("plugins", []):
         plugin_path = plugin_checkout(config, plugin)
         if not Path(plugin_path).exists():
@@ -598,6 +660,7 @@ def main():
         "stop": functools.partial(systemd_pretalx, "stop"),
         "run": pretalx_run,
         "celery": celery_run,
+        "just": just_run,
         "update": update,
         "autoupdate": autoupdate,
         "init": init,
