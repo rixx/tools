@@ -6,7 +6,7 @@ Local web UI for a YouTube watch-later playlist: random pick with duration/chann
 
 ```
 ./hub.py open           # start server if needed, resync, open browser (fish: `,bildungsfernsehen`)
-./hub.py                # serve on http://127.0.0.1:8765 in the foreground (`just run`)
+./hub.py                # serve on http://127.0.0.1:8717 in the foreground (`just run`)
 ./hub.py add <url>      # add a playlist from the shell
 ./hub.py sync           # resync all playlists
 ./hub.py auth           # connect the YouTube account (see below)

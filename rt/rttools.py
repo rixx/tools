@@ -2,7 +2,7 @@
 # /// script
 # dependencies = [
 #   "click",
-#   "rt",
+#   "rt<4",
 #   "tqdm",
 # ]
 # ///

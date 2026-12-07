@@ -3,7 +3,7 @@ set quiet
 set fallback
 set default-list
 
-# Serve the hub on http://127.0.0.1:8765 (foreground)
+# Serve the hub on http://127.0.0.1:8717 (foreground)
 run:
     ./hub.py serve
 

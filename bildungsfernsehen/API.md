@@ -1,6 +1,6 @@
 # API
 
-Backend: `uv run hub.py` on http://127.0.0.1:8765. Serves `static/` at `/`, JSON under `/api/`.
+Backend: `uv run hub.py` on http://127.0.0.1:8717. Serves `static/` at `/`, JSON under `/api/`.
 
 All timestamps ISO 8601 UTC strings. Durations in seconds (integer, may be `null` for unavailable videos).
 
